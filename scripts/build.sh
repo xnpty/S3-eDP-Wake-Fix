@@ -41,7 +41,7 @@ PY
 bash "$driver/build/build_rm620.sh" "$low_level" "$nvidia"
 bash "$driver/build/build_kms620.sh" "$low_level"
 bash "$driver/build/build_nvrm.sh" "$driver/kexts/NVRM" "$low_level/ogkm-620.70.06" "$output/rm"
-OGKM="$nvidia" bash "$driver/build/fb_build.sh" "$driver/kexts" "$output/fb"
+OGKM="$low_level/ogkm-620.70.06" bash "$driver/build/fb_build.sh" "$driver/kexts" "$output/fb"
 /usr/bin/python3 "$driver/tools/test_panel_wake_edid.py"
 /usr/bin/python3 "$driver/tools/test_display_power_retry.py"
 /usr/bin/python3 "$repo/tests/test_loq_panel.py" "$driver"

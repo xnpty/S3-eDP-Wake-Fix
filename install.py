@@ -27,6 +27,13 @@ BASE_KC = Path("/System/Library/KernelCollections")
 BACKUPS = Path("/Library/NullMoth")
 PREFIX = "LOQ-S3-eDP-"
 GPU_PATH = "IOACPIPlane:/_SB/PC00/PEG1@10000/PEGP@0"
+LCD_PATH = f"{GPU_PATH}/LCD0@8000a450"
+GPU_PCI = {
+    "vendor-id": "de100000",
+    "device-id": "e1280000",
+    "subsystem-vendor-id": "aa170000",
+    "subsystem-id": "063d0000",
+}
 
 
 def run(*args):
@@ -93,37 +100,237 @@ def inventory(file):
     return entries
 
 
-def preflight():
-    if os.uname().machine != "x86_64" or os.uname().release.split(".")[0] != "25":
-        raise RuntimeError("This kit requires Intel macOS Tahoe.")
-    nodes = plistlib.loads(run("/usr/sbin/ioreg", "-a", "-r", "-n", "PEGP", "-d", "1"))
-    pci = {"vendor-id": "de100000", "device-id": "e1280000",
-           "subsystem-vendor-id": "aa170000", "subsystem-id": "063d0000"}
-    if not any(node.get("acpi-path") == GPU_PATH and
-               all(node.get(key) == bytes.fromhex(value) for key, value in pci.items())
-               for node in nodes):
-        raise RuntimeError("The Lenovo PEG1 RTX 4050 Laptop GPU profile was not found.")
-    entries = inventory(AUXKC)
-    for identifier, (version, uuid) in KIT["companions"].items():
-        actual = entries.get(identifier)
-        if not actual or (actual[0], actual[2]) != (version, uuid):
-            raise RuntimeError(f"Install the matching HighDelay v3.0.2-nvk base driver first ({identifier}).")
+def ioreg_nodes(*args):
+    raw = run("/usr/sbin/ioreg", *args)
+    if not raw.strip():
+        return []
+    return plistlib.loads(raw)
+
+
+def detected_display_adapters():
+    try:
+        nodes = ioreg_nodes("-a", "-r", "-c", "IOPCIDevice", "-d", "1")
+    except (OSError, RuntimeError, plistlib.InvalidFileException):
+        return []
+    adapters = []
+    for node in nodes:
+        keys = ("class-code", "vendor-id", "device-id", "subsystem-vendor-id", "subsystem-id")
+        values = [node.get(key, b"") for key in keys]
+        if not all(isinstance(value, bytes) and len(value) <= 4 for value in values):
+            continue
+        pci_class, vendor, device, subvendor, subsystem = [int.from_bytes(value, "little") for value in values]
+        if pci_class >> 16 != 3 or not vendor or not device:
+            continue
+        identity = f"{vendor:04x}:{device:04x}"
+        if subvendor and subsystem:
+            identity += f" [{subvendor:04x}:{subsystem:04x}]"
+        adapters.append(identity)
+    return adapters
+
+
+def has_loq_edp_mux():
+    nodes = ioreg_nodes("-p", "IOACPIPlane", "-n", "PEG1", "-a", "-r", "-d", "3")
+    for peg1 in nodes:
+        if (peg1.get("IORegistryEntryName") != "PEG1" or
+                str(peg1.get("IORegistryEntryLocation", "")).lower() != "10000"):
+            continue
+        for pegp in peg1.get("IORegistryEntryChildren", ()):
+            if (pegp.get("IORegistryEntryName") != "PEGP" or
+                    str(pegp.get("IORegistryEntryLocation", "")).lower() != "0"):
+                continue
+            for child in pegp.get("IORegistryEntryChildren", ()):
+                if (child.get("IORegistryEntryName") == "LCD0" and
+                        str(child.get("IORegistryEntryLocation", "")).lower() == "8000a450"):
+                    return True
+    return False
+
+
+def boot_args_text():
+    try:
+        return run("/usr/sbin/sysctl", "-n", "kern.bootargs").decode(errors="replace").strip()
+    except (OSError, RuntimeError):
+        return ""
+
+
+def deep_idle_supported():
+    try:
+        nodes = ioreg_nodes("-a", "-r", "-c", "IOPMrootDomain", "-d", "1")
+    except (OSError, RuntimeError, plistlib.InvalidFileException):
+        return None
+    for node in nodes:
+        if "IOPMDeepIdleSupported" in node:
+            return bool(node["IOPMDeepIdleSupported"])
+    return False
+
+
+def diagnose_preflight(check_payload=True, require_payload=False):
+    """Run full pre-install diagnostics without stopping at the first failure."""
+    checks = []
+    failures = []
+
+    def record(status, label, detail):
+        checks.append((status, label, detail))
+        if status == "FAIL":
+            failures.append(f"{label}: {detail}")
+
+    # 1. Platform / OS check
+    uname = os.uname()
+    try:
+        prod_ver = run("/usr/bin/sw_vers", "-productVersion").decode().strip()
+        build_ver = macos_build()
+        os_desc = f"macOS {prod_ver} ({build_ver}), {uname.machine}"
+    except (OSError, RuntimeError):
+        os_desc = f"Darwin {uname.release}, {uname.machine}"
+    if uname.machine == "x86_64" and uname.release.split(".")[0] == "25":
+        record("PASS", "Platform", os_desc)
+    else:
+        record("FAIL", "Platform", f"{os_desc} — this kit requires Intel (x86_64) macOS Tahoe (Darwin 25.x)")
+
+    # 2. GPU PCI profile & discrete-only graphics mode check
+    gpu_matched = False
+    adapters = detected_display_adapters()
+    try:
+        nodes = ioreg_nodes("-a", "-r", "-n", "PEGP", "-d", "1")
+        gpu_matched = any(
+            node.get("acpi-path") == GPU_PATH and
+            all(node.get(key) == bytes.fromhex(value) for key, value in GPU_PCI.items())
+            for node in nodes
+        )
+    except (OSError, RuntimeError, plistlib.InvalidFileException) as error:
+        record("FAIL", "GPU Profile", f"Could not query PEGP in IORegistry ({error})")
+    else:
+        if gpu_matched:
+            record("PASS", "GPU Profile", "Lenovo LOQ PEG1 RTX 4050 (10de:28e1, subsystem 17aa:3d06)")
+            igpus = [adapter for adapter in adapters if adapter.startswith("8086:")]
+            if igpus:
+                record("WARN", "Graphics Mode",
+                       f"Intel iGPU detected alongside RTX ({', '.join(adapters)}) — verify BIOS is set to Discrete Graphics (dGPU-only)")
+            elif adapters:
+                record("PASS", "Graphics Mode", "Discrete-only PCI display configuration (no active iGPU detected)")
+        else:
+            found_text = ", ".join(adapters) if adapters else "none reported"
+            record("FAIL", "GPU Profile",
+                   f"Unsupported GPU ({found_text}); requires Lenovo LOQ RTX 4050 10de:28e1 [17aa:3d06] at {GPU_PATH}")
+
+    # 3. ACPI eDP MUX device check (PEG1@10000/PEGP@0/LCD0@8000a450 in IOACPIPlane)
+    try:
+        lcd_matched = has_loq_edp_mux()
+    except (OSError, RuntimeError, plistlib.InvalidFileException) as error:
+        record("WARN", "ACPI eDP MUX", f"Could not query PEG1/PEGP/LCD0 in IOACPIPlane ({error})")
+    else:
+        if lcd_matched:
+            record("PASS", "ACPI eDP MUX", f"{LCD_PATH} present (discrete eDP MUX path available)")
+        else:
+            record("FAIL", "ACPI eDP MUX",
+                   f"{LCD_PATH} not found — verify BIOS is in discrete-only graphics mode on a supported LOQ board")
+
+    # 4. ACPI S3 vs Deep Idle check
+    deep_idle = deep_idle_supported()
+    if deep_idle is True:
+        record("WARN", "Sleep Mode",
+               "IOPMDeepIdleSupported=True — disable custom Deep Idle SSDT in OpenCore so macOS enters ACPI S3")
+    elif deep_idle is False:
+        record("PASS", "Sleep Mode", "IOPMDeepIdleSupported=False (ACPI S3 path active)")
+    else:
+        record("WARN", "Sleep Mode", "Could not read IOPMDeepIdleSupported from IOPMrootDomain")
+
+    # 5. Boot-arg check
+    args_tokens = boot_args_text().split()
+    if "nvrmloqs3=1" in args_tokens:
+        record("PASS", "Boot-Arg", "nvrmloqs3=1 is active in kern.bootargs")
+    else:
+        record("INFO", "Boot-Arg", "nvrmloqs3=1 not yet active (add nvrmloqs3=1 to OpenCore boot-args before rebooting)")
+
+    # 6. AuxKC, HighDelay companions, and installed NVRM / NVRMFB
+    entries = {}
     changes = []
-    for name, spec in KEXTS.items():
-        target = bundle(EXTENSIONS, name)
-        identifier = f"com.nullmoth.{name}"
-        entry = entries.get(identifier)
-        if target.is_symlink() or not entry or entry[:2] != (spec["version"], str(target)):
-            raise RuntimeError(f"Expected the {spec['version']} release of {name} in /Library/Extensions.")
-        if digest(info_plist(EXTENSIONS, name)) != spec["plist_sha256"]:
-            raise RuntimeError(f"The installed {name} bundle metadata differs from the supported release.")
-        uuid = binary_uuid(executable(EXTENSIONS, name))
-        if uuid != entry[2] or uuid not in (spec["stock_uuid"], spec["uuid"]):
-            raise RuntimeError(f"{name} differs from the supported stock or patched build.")
-        if uuid == spec["stock_uuid"]:
-            changes.append(name)
-        elif digest(executable(EXTENSIONS, name)) != spec["binary_sha256"]:
-            raise RuntimeError(f"The patched {name} executable has a different digest.")
+    tag = KIT["driver_source"]["tag"]
+    try:
+        entries = inventory(AUXKC)
+    except (OSError, RuntimeError) as error:
+        record("FAIL", "AuxKC", f"Could not inspect {AUXKC} ({error})")
+    else:
+        for identifier, (version, uuid) in KIT["companions"].items():
+            actual = entries.get(identifier)
+            if actual and (actual[0], actual[2]) == (version, uuid):
+                record("PASS", f"Companion {identifier}", f"{version} ({uuid})")
+            else:
+                actual_desc = f"{actual[0]} ({actual[2]})" if actual else "not installed"
+                record("FAIL", f"Companion {identifier}",
+                       f"found {actual_desc}; install matching HighDelay {tag} base driver first (expected {version} {uuid})")
+
+        for name, spec in KEXTS.items():
+            target = bundle(EXTENSIONS, name)
+            identifier = f"com.nullmoth.{name}"
+            entry = entries.get(identifier)
+            if target.is_symlink() or not target.is_dir() or not entry or entry[:2] != (spec["version"], str(target)):
+                actual_desc = f"{entry[0]} at {entry[1]}" if entry else "missing"
+                record("FAIL", f"Installed {name}",
+                       f"found {actual_desc}; expected {spec['version']} in {EXTENSIONS}")
+                continue
+            plist_file = info_plist(EXTENSIONS, name)
+            exe_file = executable(EXTENSIONS, name)
+            if not plist_file.is_file() or digest(plist_file) != spec["plist_sha256"]:
+                record("FAIL", f"Installed {name}", f"Info.plist digest differs from HighDelay {tag} release")
+                continue
+            try:
+                uuid = binary_uuid(exe_file)
+            except (OSError, RuntimeError) as error:
+                record("FAIL", f"Installed {name}", f"Invalid executable ({error})")
+                continue
+            if uuid != entry[2]:
+                record("FAIL", f"Installed {name}",
+                       f"Disk UUID {uuid} differs from AuxKC UUID {entry[2]} (rebuild AuxKC or reinstall base driver)")
+            elif uuid == spec["stock_uuid"]:
+                changes.append(name)
+                record("PASS", f"Installed {name}", f"stock {spec['version']} ({uuid}) — ready to patch")
+            elif uuid == spec["uuid"]:
+                if digest(exe_file) == spec["binary_sha256"]:
+                    record("PASS", f"Installed {name}", f"already patched {spec['version']} ({uuid})")
+                else:
+                    record("FAIL", f"Installed {name}", "Patched executable SHA-256 digest mismatch")
+            else:
+                record("FAIL", f"Installed {name}",
+                       f"UUID {uuid} does not match supported {tag} stock ({spec['stock_uuid']}) or patched build")
+
+    # 7. Release payload verification when payload/ is present beside install.py
+    payload_dir = HERE / "payload"
+    if check_payload:
+        if payload_dir.is_dir():
+            for name in KEXTS:
+                try:
+                    verify_payload(payload_dir, name)
+                except (OSError, RuntimeError) as error:
+                    record("FAIL", f"Payload {name}", str(error))
+                else:
+                    record("PASS", f"Payload {name}", f"checksum, UUID ({KEXTS[name]['uuid']}), and signature verified")
+        elif require_payload:
+            record("FAIL", "Payload", f"Missing payload/ directory beside {HERE.name} — download the release ZIP to install")
+        else:
+            record("WARN", "Payload", f"No payload/ directory beside {HERE.name} (source-only checkout)")
+
+    return entries, changes, checks, failures
+
+
+def print_diagnostics(checks, failures, changes):
+    print(f"=== {NAME} {KIT['version']} Pre-Install Diagnostics ===")
+    for status, label, detail in checks:
+        print(f"  [{status:4s}] {label}: {detail}")
+    if failures:
+        print(f"Verdict: NOT ELIGIBLE ({len(failures)} check(s) failed) — installation blocked.")
+        if (HERE / "diagnose.py").is_file():
+            print("Tip: Run '/usr/bin/python3 diagnose.py --connector edp --screen dark' after a sleep/wake attempt to collect a report.")
+    elif not changes:
+        print("Verdict: ALREADY INSTALLED (both release kexts are already patched).")
+    else:
+        print(f"Verdict: READY TO INSTALL (kexts to update: {', '.join(changes)}).")
+
+
+def preflight(require_payload=False):
+    entries, changes, checks, failures = diagnose_preflight(check_payload=True, require_payload=require_payload)
+    print_diagnostics(checks, failures, changes)
+    if failures:
+        raise RuntimeError(f"Pre-install diagnostics failed ({len(failures)} error(s)). Fix the [FAIL] item(s) above before installing.")
     return entries, changes
 
 
@@ -185,6 +392,7 @@ def replace_bundles(work, names):
 def build_auxkc(out, entries):
     args = [
         "/usr/bin/kmutil", "create", "-V", "release", "-a", "x86_64", "--new", "aux",
+        "--explicit-only",
         "-B", str(BASE_KC / "BootKernelExtensions.kc"),
         "-S", str(BASE_KC / "SystemKernelExtensions.kc"), "-A", str(out),
         "--no-authorization",
@@ -201,7 +409,7 @@ def macos_build():
 
 
 def install():
-    before, names = preflight()
+    before, names = preflight(require_payload=True)
     if not names:
         print("Both release kexts are already installed.")
         return
@@ -269,15 +477,14 @@ def rollback(backup):
 def main():
     parser = argparse.ArgumentParser(description=f"{NAME}. {__doc__}")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("check")
-    commands.add_parser("install")
-    undo = commands.add_parser("rollback")
+    commands.add_parser("check", help="Run full pre-install diagnostics without modifying the system")
+    commands.add_parser("diagnose", help="Alias for check (run full pre-install diagnostics)")
+    commands.add_parser("install", help="Run pre-install diagnostics and install the matched kexts")
+    undo = commands.add_parser("rollback", help="Restore the original kexts and AuxKC from a backup")
     undo.add_argument("backup", type=Path)
     args = parser.parse_args()
-    if args.command == "check":
-        _, changes = preflight()
-        print("Supported LOQ RTX 4050 profile and matching Tahoe driver found.")
-        print(f"Kexts to update: {', '.join(changes) or 'both already patched'}")
+    if args.command in ("check", "diagnose"):
+        preflight()
         return
     with install_lock():
         if args.command == "install":

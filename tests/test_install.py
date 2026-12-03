@@ -6,6 +6,7 @@ from importlib.util import module_from_spec, spec_from_file_location
 from io import StringIO
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import tempfile
 import unittest
@@ -49,7 +50,7 @@ class InstallTest(unittest.TestCase):
 
         methods = patch.multiple(
             installer, AUXKC=self.aux, EXTENSIONS=self.ext, BACKUPS=self.backups, HERE=root,
-            preflight=lambda: (self.before, self.names),
+            preflight=lambda require_payload=False: (self.before, self.names),
             verify_payload=lambda directory, name: None,
             copy_bundle=shutil.copytree,
             build_auxkc=lambda out, before: out.write_bytes(b"linked"),
@@ -113,6 +114,130 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(self.aux.read_bytes(), b"existing")
         for name in self.names:
             self.assertEqual(installer.executable(self.ext, name).read_bytes(), b"stock")
+
+
+class DiagnosticsTest(unittest.TestCase):
+    def _mock_uname(self, machine="x86_64", release="25.7.1"):
+        return os.uname_result(("Darwin", "host", release, "ver", machine))
+
+    def _mock_run_factory(self, gpu_ok=True, lcd_ok=True, deep_idle=False, bootargs="nvrmloqs3=1", hybrid_igpu=False):
+        pegp = [{"acpi-path": installer.GPU_PATH, **{k: bytes.fromhex(v) for k, v in installer.GPU_PCI.items()}}] if gpu_ok else []
+        peg1 = [{
+            "IORegistryEntryName": "PEG1",
+            "IORegistryEntryLocation": "10000",
+            "IORegistryEntryChildren": [{
+                "IORegistryEntryName": "PEGP",
+                "IORegistryEntryLocation": "0",
+                "IORegistryEntryChildren": [{
+                    "IORegistryEntryName": "LCD0",
+                    "IORegistryEntryLocation": "8000a450",
+                }],
+            }],
+        }] if lcd_ok else []
+        pci = [{
+            "class-code": bytes.fromhex("00000300"),
+            "vendor-id": bytes.fromhex("de100000"),
+            "device-id": bytes.fromhex("e1280000" if gpu_ok else "84280000"),
+            "subsystem-vendor-id": bytes.fromhex("aa170000"),
+            "subsystem-id": bytes.fromhex("063d0000" if gpu_ok else "99990000"),
+        }]
+        if hybrid_igpu:
+            pci.append({
+                "class-code": bytes.fromhex("00000300"),
+                "vendor-id": bytes.fromhex("86800000"),
+                "device-id": bytes.fromhex("a0a70000"),
+                "subsystem-vendor-id": bytes.fromhex("aa170000"),
+                "subsystem-id": bytes.fromhex("063d0000"),
+            })
+        pm = [{"IOPMDeepIdleSupported": deep_idle}]
+
+        def fake_run(*args):
+            if args[:2] == ("/usr/bin/sw_vers", "-productVersion"):
+                return b"26.7.1\n"
+            if args[:2] == ("/usr/bin/sw_vers", "-buildVersion"):
+                return b"25G241\n"
+            if args[:4] == ("/usr/sbin/ioreg", "-a", "-r", "-n") and args[4] == "PEGP":
+                return plistlib.dumps(pegp) if pegp else b""
+            if args[:5] == ("/usr/sbin/ioreg", "-p", "IOACPIPlane", "-n", "PEG1"):
+                return plistlib.dumps(peg1) if peg1 else b""
+            if args[:4] == ("/usr/sbin/ioreg", "-a", "-r", "-c") and args[4] == "IOPCIDevice":
+                return plistlib.dumps(pci)
+            if args[:4] == ("/usr/sbin/ioreg", "-a", "-r", "-c") and args[4] == "IOPMrootDomain":
+                return plistlib.dumps(pm)
+            if args == ("/usr/sbin/sysctl", "-n", "kern.bootargs"):
+                return bootargs.encode()
+            raise AssertionError(f"Unexpected command: {args}")
+
+        return fake_run
+
+    def test_diagnostics_reports_all_failures_without_stopping_early(self):
+        with patch.object(installer.os, "uname", return_value=self._mock_uname()), \
+             patch.object(installer, "run", side_effect=self._mock_run_factory(gpu_ok=False, lcd_ok=False, deep_idle=True, bootargs="")), \
+             patch.object(installer, "inventory", return_value={}):
+            _, changes, checks, failures = installer.diagnose_preflight(check_payload=False)
+        self.assertEqual(changes, [])
+        statuses = {label: status for status, label, _ in checks}
+        self.assertEqual(statuses["Platform"], "PASS")
+        self.assertEqual(statuses["GPU Profile"], "FAIL")
+        self.assertEqual(statuses["ACPI eDP MUX"], "FAIL")
+        self.assertEqual(statuses["Sleep Mode"], "WARN")
+        self.assertEqual(statuses["Boot-Arg"], "INFO")
+        self.assertGreaterEqual(len(failures), 4)
+        out = StringIO()
+        with redirect_stdout(out):
+            installer.print_diagnostics(checks, failures, changes)
+        self.assertIn("NOT ELIGIBLE", out.getvalue())
+        self.assertIn("10de:2884 [17aa:9999]", out.getvalue())
+        self.assertIn("IOPMDeepIdleSupported=True", out.getvalue())
+
+    def test_diagnostics_warns_on_hybrid_igpu_and_blocks_missing_payload_for_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(installer, "HERE", root), \
+                 patch.object(installer.os, "uname", return_value=self._mock_uname()), \
+                 patch.object(installer, "run", side_effect=self._mock_run_factory(gpu_ok=True, lcd_ok=True, hybrid_igpu=True)), \
+                 patch.object(installer, "inventory", return_value={}):
+                _, _, checks_check, _ = installer.diagnose_preflight(check_payload=True, require_payload=False)
+                _, _, checks_install, _ = installer.diagnose_preflight(check_payload=True, require_payload=True)
+            statuses_check = {label: status for status, label, _ in checks_check}
+            statuses_install = {label: status for status, label, _ in checks_install}
+            self.assertEqual(statuses_check["Graphics Mode"], "WARN")
+            self.assertEqual(statuses_check["Payload"], "WARN")
+            self.assertEqual(statuses_install["Payload"], "FAIL")
+
+    def test_diagnostics_ready_to_install_on_matching_stock_system(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ext = Path(tmp)
+            entries = {}
+            for ident, (ver, uuid) in installer.KIT["companions"].items():
+                entries[ident] = (ver, f"/Library/Extensions/{ident}.kext", uuid)
+            plists = {}
+            for name, spec in installer.KEXTS.items():
+                exe = installer.executable(ext, name)
+                exe.parent.mkdir(parents=True)
+                exe.write_bytes(b"stock")
+                plist = installer.info_plist(ext, name)
+                plist.write_bytes(b"plist")
+                plists[plist] = spec["plist_sha256"]
+                entries[f"com.nullmoth.{name}"] = (spec["version"], str(installer.bundle(ext, name)), spec["stock_uuid"])
+
+            def fake_digest(path):
+                return plists[path]
+
+            def fake_uuid(path):
+                return installer.KEXTS[path.name]["stock_uuid"]
+
+            with patch.object(installer, "EXTENSIONS", ext), \
+                 patch.object(installer.os, "uname", return_value=self._mock_uname()), \
+                 patch.object(installer, "run", side_effect=self._mock_run_factory(gpu_ok=True, lcd_ok=True, deep_idle=False)), \
+                 patch.object(installer, "inventory", return_value=entries), \
+                 patch.object(installer, "digest", side_effect=fake_digest), \
+                 patch.object(installer, "binary_uuid", side_effect=fake_uuid), \
+                 patch.object(installer, "verify_payload", return_value=None):
+                _, changes, checks, failures = installer.diagnose_preflight(check_payload=False)
+            self.assertEqual(failures, [])
+            self.assertEqual(changes, list(installer.KEXTS))
+            self.assertTrue(all(st == "PASS" for st, _, _ in checks))
 
 
 if __name__ == "__main__":

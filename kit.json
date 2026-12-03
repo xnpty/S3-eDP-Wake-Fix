@@ -1,10 +1,10 @@
 {
   "name": "S3-eDP-Wake-Fix",
-  "version": "0.1.1",
+  "version": "0.3.0-v3.0.5",
   "driver_source": {
     "url": "https://github.com/HighDelay/nvidia-macos-driver-nvk",
-    "tag": "v3.0.2-nvk",
-    "commit": "6a00e9bc808acb781270d041ee023ccf468b2b90"
+    "tag": "v3.0.5-nvk",
+    "commit": "6f2cfdc434ad6d1fe825705df141b77a18dcc0da"
   },
   "nvidia_source": {
     "url": "https://github.com/NVIDIA/open-gpu-kernel-modules",
@@ -21,22 +21,28 @@
   },
   "kexts": {
     "NVRM": {
-      "version": "3.0.2",
-      "stock_uuid": "1C74D97E-B23D-3336-8DA0-82D679143014",
-      "uuid": "1DEF6CBC-7D29-3AF7-BE5A-0881EC5316F9",
-      "binary_sha256": "128d347209b7eca8150389cbbd1e7a8bdf47f2a868fcfe0d0557b2668bae9b86",
-      "plist_sha256": "b686282c1ff641969073fbbfcb55715d7b95e6a1925d61a69e3ea77730141b53"
+      "version": "3.0.4",
+      "stock_uuid": "5F1997E0-518E-3391-975F-34AA5BAEB937",
+      "uuid": "3B7EEAAE-85D1-308D-B367-107ED0B88843",
+      "binary_sha256": "8a6866df8c3ceb882c2bb2fa9449ae183741cc1473e8e348efad5f3cea61a66b",
+      "plist_sha256": "014e08091d4c7361cd755f457e411012384b379d6f5b71fb88a4fbf71744d0d9"
     },
     "NVRMFB": {
-      "version": "3.0.1",
-      "stock_uuid": "C2536BB2-74EA-3114-A7DF-AC77F02E6EA8",
-      "uuid": "50BB03BF-D7F1-36AA-9588-9CFD07B29B5A",
-      "binary_sha256": "21c6f5b2de415dbcd133e87ea773be7caff3dc0b8efe2b30908a182ee1458b75",
-      "plist_sha256": "5e638db6416034c120db857d16e8bdadc082d0daf5c7c32f559df23f72d8d7b6"
+      "version": "3.0.5",
+      "stock_uuid": "01FA2441-A513-3AFB-8DB7-904542BDB724",
+      "uuid": "778CC6F5-DF2C-354D-8501-6768EC1D9C18",
+      "binary_sha256": "5cfb67a631ec66ef4a033c8d5c2ec2709c00df54f093f5796b58b8ef87ed9c40",
+      "plist_sha256": "67aa803b11ad0c6c6d4ad4e059283d82e2e598085d31a69ffa12f3031e3f5546"
     }
   },
   "companions": {
-    "com.nullmoth.NVAccel": ["3.0.2", "C2A5599E-E981-3CEE-8E2E-33E95ADCF328"],
-    "com.nullmoth.NVRMAGDC": ["3.0.1", "EEED0224-B389-3677-9AA0-0393429946FC"]
+    "com.nullmoth.NVAccel": [
+      "3.0.5",
+      "ABDA6F2F-9037-3B5E-8705-0C43D9A32B23"
+    ],
+    "com.nullmoth.NVRMAGDC": [
+      "3.0.3",
+      "BEC236C6-6C58-3E6C-BB61-10BFD8C59270"
+    ]
   }
 }

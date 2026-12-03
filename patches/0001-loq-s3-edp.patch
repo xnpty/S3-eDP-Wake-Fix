@@ -1,8 +1,8 @@
 diff --git a/kexts/NVRM/NVRM.cpp b/kexts/NVRM/NVRM.cpp
-index 65994fbb26ef8f4c4245936730fb4e4ce7115754..eb766260477dabdffc92c3e5d55cc5c77eeee176 100644
+index 77fe579..4380840 100644
 --- a/kexts/NVRM/NVRM.cpp
 +++ b/kexts/NVRM/NVRM.cpp
-@@ -21,6 +21,7 @@ extern "C" void nv_xnu_power_refresh(void);   // nv_xnu_power.cpp
+@@ -31,6 +31,7 @@ extern "C" void nv_xnu_power_refresh(void);   // nv_xnu_power.cpp
  #include <IOKit/IOPlatformExpert.h>
  #include <IOKit/acpi/IOACPIPlatformDevice.h>
  #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -10,7 +10,7 @@ index 65994fbb26ef8f4c4245936730fb4e4ce7115754..eb766260477dabdffc92c3e5d55cc5c7
  #include <mach/mach_time.h>
  #include <kern/sched_prim.h>
  #include <libkern/OSDebug.h>
-@@ -71,6 +72,13 @@ extern "C" void *nvkms_xnu_kapi_table(void);
+@@ -83,6 +84,13 @@ extern "C" void *nvkms_xnu_kapi_table(void);
  extern "C" NvU64 nv_xnu_phys_for_kernel_va(const void *va);
  class NVRMDisplay : public IOService { OSDeclareDefaultStructors(NVRMDisplay) };
  OSDefineMetaClassAndStructors(NVRMDisplay, IOService)
@@ -24,17 +24,17 @@ index 65994fbb26ef8f4c4245936730fb4e4ce7115754..eb766260477dabdffc92c3e5d55cc5c7
  #define NVRM_MAX_HEADS 4
  static IOService *gDisplayNub0;
  static void nvrm_display_publish(IOService *provider, NvU32 gpuId)
-@@ -148,6 +156,9 @@ private:
-     } fPciSave = {};
-     void gpuSuspend();
-     void gpuResume();
+@@ -176,6 +184,9 @@ private:
+     void restoreAspm();
+     bool gpuSuspend(bool runtime = false);
+     bool gpuResume();
 +    LoqPanelState fLoqPanelState;
 +    void saveLoqPanelState();
 +    void restoreLoqPanelState();
-     void pciSaveForSleep();
-     bool pciRestoreAfterWake();
-     bool gpuAnswers();
-@@ -1742,6 +1753,123 @@ IOReturn NVRM::setPowerState(unsigned long ordinal, IOService *device)
+     void rtd3Prepare();
+     void rtd3Arm();
+     void rtd3Stop();
+@@ -2196,6 +2207,123 @@ IOReturn NVRM::setPowerState(unsigned long ordinal, IOService *device)
      return kIOPMAckImplied;
  }
  
@@ -157,30 +157,30 @@ index 65994fbb26ef8f4c4245936730fb4e4ce7115754..eb766260477dabdffc92c3e5d55cc5c7
 +
  // Linux order (nvidia_suspend): NVKMS first, while the GPU still serves the core channel, then RM standby. RM saves
  // what it must keep from VRAM to system memory and unloads GSP-RM; the GPU then loses power with the slot.
- void NVRM::gpuSuspend()
-@@ -1749,6 +1877,7 @@ void NVRM::gpuSuspend()
+ bool NVRM::gpuSuspend(bool runtime)
+@@ -2204,6 +2332,7 @@ bool NVRM::gpuSuspend(bool runtime)
      uint64_t t0 = mach_absolute_time();
      fPmCycles++;
      nvrm_power_suspend(fPower);  // drain before closing the RM PM gate
-+    saveLoqPanelState();
++    if (!runtime) saveLoqPanelState();
      OSCompareAndSwap(kGpuPmRunning, kGpuPmSuspended, &fGpuPm);
      setProperty("nvrm-pm", "suspended");
      LOG("sleep #%u: suspending the GPU (NVKMS, then RM standby)", fPmCycles);
-@@ -1778,6 +1907,7 @@ void NVRM::gpuResume()
+@@ -2253,6 +2382,7 @@ bool NVRM::gpuResume()
      LOG("wake #%u: resuming the GPU", fPmCycles);
      nv_xnu_pm_take();
      bool ok = pciRestoreAfterWake() && gpuAnswers();
 +    if (ok) restoreLoqPanelState();
-     if (fIntSrc) fIntSrc->enable();
+     if (ok && fIntSrc) fIntSrc->enable();
      NV_STATUS st = ok ? rm_power_management(NULL, &fNv, NV_PM_ACTION_RESUME) : NV_ERR_GPU_IS_LOST;
      ok = st == NV_OK;
 diff --git a/kexts/NVRMFB/fb/nvrm-fb.cpp b/kexts/NVRMFB/fb/nvrm-fb.cpp
-index 0a5489b155260e475a400e5df4f3c3cda26c5f0f..957548331a536d8cb6f23d7a1e11f24bba7c43df 100644
+index c728bf6..ffaadeb 100644
 --- a/kexts/NVRMFB/fb/nvrm-fb.cpp
 +++ b/kexts/NVRMFB/fb/nvrm-fb.cpp
-@@ -1593,6 +1593,36 @@ void NVRMNVDAFramebuffer::hotplugKick()
-     uint64_t d; clock_interval_to_deadline(1500, kMillisecondScale, &d);
-     thread_call_enter_delayed(gHotplug, d);
+@@ -1901,6 +1901,36 @@ void NVRMNVDAFramebuffer::hotplugPollFire(thread_call_param_t, thread_call_param
+     clock_interval_to_deadline(gHotplugPollSec, kSecondScale, &deadline);
+     thread_call_enter_delayed(gHotplugPoll, deadline);
  }
 +
 +static bool nvrmDefaultEdid(const NvU8 *bytes, NvU32 size)
@@ -214,13 +214,13 @@ index 0a5489b155260e475a400e5df4f3c3cda26c5f0f..957548331a536d8cb6f23d7a1e11f24b
 +
  void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
  {
-     NVRMNVDAFramebuffer *me = gFB;
-@@ -1619,6 +1649,12 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
+     IORecursiveLock *sl = startLock();
+@@ -1945,6 +1975,12 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
              // that was seen disconnected and is connected again gets its head lit with the same full mode set the
              // display-wake path uses (reflip). Only on that transition, so other display events cause no modeset.
              if (!dynOk) continue;
 +            if (nvrmRestorePanelEdid(gDpy[kdpy], dd)) {
-+                const bool restored = me->fKms->getDynamicDisplayInfo(me->fDev, dd) && dd->connected;
++                const bool restored = kms->getDynamicDisplayInfo(gDev, dd) && dd->connected;
 +                FBLOG("internal panel 0x%x: restored %u-byte EDID after NVIDIA fallback -> %s",
 +                      handles[i], (unsigned)dd->edid.bufferSize, restored ? "ok" : "not ready");
 +                if (!restored) continue;
@@ -228,7 +228,7 @@ index 0a5489b155260e475a400e5df4f3c3cda26c5f0f..957548331a536d8cb6f23d7a1e11f24b
              gDpy[kdpy].connected = dd->connected ? NV_TRUE : NV_FALSE;
              bool audioTypeChanged = false;
              if (dd->connected && kdpy >= 0) {
-@@ -4554,9 +4590,14 @@ IOReturn NVRMNVDAFramebuffer::setPowerState(unsigned long ordinal, IOService *de
+@@ -5456,9 +5492,14 @@ IOReturn NVRMNVDAFramebuffer::setPowerState(unsigned long ordinal, IOService *de
      FBLOG("setPowerState %lu", (unsigned long)ordinal);
      if (ordinal) {
          fPowerOn = true;
@@ -247,7 +247,7 @@ index 0a5489b155260e475a400e5df4f3c3cda26c5f0f..957548331a536d8cb6f23d7a1e11f24b
          // This override replaces IOFramebuffer::setPowerState, so the family's wake work never runs, and
          // handleEvent() does nothing off the controller's power thread - so no client ever saw kIOFBNotifyDidWake,
 diff --git a/tools/test_display_power_retry.py b/tools/test_display_power_retry.py
-index 132c60a455c8be28c32d20c448f3c92655be3984..d14bc3bbc84d56c36adefae06f06fa20c75e5c2b 100644
+index 7bc19a2..b8e9b97 100644
 --- a/tools/test_display_power_retry.py
 +++ b/tools/test_display_power_retry.py
 @@ -18,6 +18,7 @@ assert 'return kIOReturnSuccess' in connection_power and 'setHeadPower' not in c
@@ -268,13 +268,11 @@ index 132c60a455c8be28c32d20c448f3c92655be3984..d14bc3bbc84d56c36adefae06f06fa20
 +}
  struct NVRMNVDAFramebuffer {
      NVRMHeadGateState fPrimaryGate;
-     bool fHeadSlept=false, fModeSet=true, sleepOK=true, wakeOK=true;
-@@ -49,8 +54,12 @@ struct NVRMNVDAFramebuffer {
-     void *fSurf=this;
-     unsigned fHead=0, sleeps=0, wakes=0, notifications=0, audioPublishes=0;
+     NVRMHeadGateState &primaryGate() { return fPrimaryGate; }
+@@ -53,6 +58,12 @@ struct NVRMNVDAFramebuffer {
      void publishDisplayAudioProperties() { audioPublishes++; }
--    unsigned ddcCalls=0; bool ddcLast=true;
--    void ddcSetPowered(bool on) { ddcCalls++; ddcLast=on; }   // DDC/CI follows display power (w29-display)
+     unsigned ddcCalls=0; bool ddcLast=true;
+     void ddcSetPowered(bool on) { ddcCalls++; ddcLast=on; }   // DDC/CI follows display power (w29-display)
 +    void *fGpuWake=this;
 +    unsigned wakeRetries=0;
 +    void scheduleCall(void *call,uint64_t deadline) {
@@ -284,7 +282,7 @@ index 132c60a455c8be28c32d20c448f3c92655be3984..d14bc3bbc84d56c36adefae06f06fa20
      int fStopping=0, fReflipRc=0;
      bool headOff() { sleeps++; return sleepOK; }
      bool reflip() { wakes++; return wakeOK; }
-@@ -71,6 +80,7 @@ int main() {
+@@ -73,6 +84,7 @@ int main() {
      f.wakeOK=false; f.setPowerState(1,nullptr);
      // a failed wake stays retryable, and WindowServer is still told the display is on (1.14.7 behaviour)
      assert(f.fHeadSlept && f.wakes==1 && f.notifications==1);
@@ -292,7 +290,7 @@ index 132c60a455c8be28c32d20c448f3c92655be3984..d14bc3bbc84d56c36adefae06f06fa20
      // the display's audio is published again only once the head really is back (PR #366)
      assert(f.audioPublishes==0);
      f.wakeOK=true; f.setPowerState(1,nullptr);
-@@ -93,15 +103,13 @@ int main() {
+@@ -95,6 +107,7 @@ int main() {
      // a display wake before NVRM resumed the GPU pushes nothing and leaves the head for NVRM's resume to light
      wakes=f.wakes; unsigned notes=f.notifications; f.setPowerState(1,nullptr);
      assert(f.fHeadSlept && f.wakes==wakes && f.fPowerOn && f.notifications==notes+1 && !f.familyWakes);
@@ -300,15 +298,6 @@ index 132c60a455c8be28c32d20c448f3c92655be3984..d14bc3bbc84d56c36adefae06f06fa20
      // the first power-on after a system sleep lights the head and does the family's wake work once
      f.setPowerState(0,nullptr); f.gpuReady=true; f.fSysSlept=true; f.pagingState=false;
      notes=f.notifications; f.setPowerState(1,nullptr);
-     assert(!f.fHeadSlept && f.wakes==wakes+1 && f.familyWakes==1 && !f.fSysSlept && f.pagingState);
-     assert(f.notifications==notes+1);
-     f.setPowerState(1,nullptr); assert(f.familyWakes==1 && f.notifications==notes+2);
--    // DDC/CI is told about every power transition, awake or asleep, so a sleeping monitor is not sent commands
--    unsigned dc=f.ddcCalls; f.setPowerState(0,nullptr); assert(f.ddcCalls==dc+1 && !f.ddcLast);
--    f.setPowerState(1,nullptr); assert(f.ddcCalls==dc+2 && f.ddcLast);
-     puts("PASS: failed sleep, failed wake retry with notification, audio republished only on a real wake, connection power no-op, repeated requests, opt-out, shutdown, unavailable gate, GPU standby, wake before resume, system wake");
- }
- '''
 diff --git a/tools/test_panel_wake_edid.py b/tools/test_panel_wake_edid.py
 new file mode 100644
 index 0000000..72fd6a3
