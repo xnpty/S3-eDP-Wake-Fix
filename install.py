@@ -181,10 +181,10 @@ def diagnose_preflight(check_payload=True, require_payload=False):
         os_desc = f"macOS {prod_ver} ({build_ver}), {uname.machine}"
     except (OSError, RuntimeError):
         os_desc = f"Darwin {uname.release}, {uname.machine}"
-    if uname.machine == "x86_64" and uname.release.split(".")[0] == "25":
+    if uname.machine == "x86_64" and uname.release.split(".")[0] in ("24", "25"):
         record("PASS", "Platform", os_desc)
     else:
-        record("FAIL", "Platform", f"{os_desc} — this kit requires Intel (x86_64) macOS Tahoe (Darwin 25.x)")
+        record("FAIL", "Platform", f"{os_desc} — this kit requires Intel (x86_64) macOS 15 Sequoia / 26 Tahoe (Darwin 24.x/25.x)")
 
     # 2. Universal NVIDIA PCI GPU & ACPI display MUX discovery
     adapters = detected_display_adapters()
@@ -268,14 +268,15 @@ def diagnose_preflight(check_payload=True, require_payload=False):
     except (OSError, RuntimeError) as error:
         record("FAIL", "AuxKC", f"Could not inspect {AUXKC} ({error})")
     else:
-        for identifier, (version, uuid) in KIT["companions"].items():
+        for identifier, (version, expected_uuids) in KIT["companions"].items():
+            allowed_uuids = [expected_uuids] if isinstance(expected_uuids, str) else list(expected_uuids)
             actual = entries.get(identifier)
-            if actual and (actual[0], actual[2]) == (version, uuid):
-                record("PASS", f"Companion {identifier}", f"{version} ({uuid})")
+            if actual and actual[0] == version and actual[2] in allowed_uuids:
+                record("PASS", f"Companion {identifier}", f"{version} ({actual[2]})")
             else:
                 actual_desc = f"{actual[0]} ({actual[2]})" if actual else "not installed"
                 record("FAIL", f"Companion {identifier}",
-                       f"found {actual_desc}; install matching HighDelay {tag} base driver first (expected {version} {uuid})")
+                       f"found {actual_desc}; install matching HighDelay {tag} base driver first (expected {version} {'/'.join(allowed_uuids)})")
 
         for name, spec in KEXTS.items():
             target = bundle(EXTENSIONS, name)

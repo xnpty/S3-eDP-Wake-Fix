@@ -221,7 +221,8 @@ class DiagnosticsTest(unittest.TestCase):
             ext = Path(tmp)
             entries = {}
             for ident, (ver, uuid) in installer.KIT["companions"].items():
-                entries[ident] = (ver, f"/Library/Extensions/{ident}.kext", uuid)
+                chosen_uuid = uuid if isinstance(uuid, str) else uuid[0]
+                entries[ident] = (ver, f"/Library/Extensions/{ident}.kext", chosen_uuid)
             plists = {}
             for name, spec in installer.KEXTS.items():
                 exe = installer.executable(ext, name)
