@@ -163,6 +163,18 @@ def deep_idle_supported():
     return False
 
 
+def macos_build():
+    return run("/usr/bin/sw_vers", "-buildVersion").decode().strip()
+
+
+def version_compatible(installed_ver, expected_ver):
+    return (
+        installed_ver == expected_ver
+        or installed_ver.startswith(f"{expected_ver}.")
+        or installed_ver == "0.1"
+    )
+
+
 def diagnose_preflight(check_payload=True, require_payload=False):
     """Run full pre-install diagnostics without stopping at the first failure."""
     checks = []
@@ -181,10 +193,11 @@ def diagnose_preflight(check_payload=True, require_payload=False):
         os_desc = f"macOS {prod_ver} ({build_ver}), {uname.machine}"
     except (OSError, RuntimeError):
         os_desc = f"Darwin {uname.release}, {uname.machine}"
-    if uname.machine == "x86_64" and uname.release.split(".")[0] in ("24", "25"):
+    darwin_major = int(uname.release.split(".")[0]) if uname.release.split(".")[0].isdigit() else 0
+    if uname.machine == "x86_64" and darwin_major >= 24:
         record("PASS", "Platform", os_desc)
     else:
-        record("FAIL", "Platform", f"{os_desc} — this kit requires Intel (x86_64) macOS 15 Sequoia / 26 Tahoe (Darwin 24.x/25.x)")
+        record("FAIL", "Platform", f"{os_desc} — this kit requires Intel (x86_64) macOS 15 Sequoia or newer (Darwin 24+)")
 
     # 2. Universal NVIDIA PCI GPU & ACPI display MUX discovery
     adapters = detected_display_adapters()
@@ -271,26 +284,27 @@ def diagnose_preflight(check_payload=True, require_payload=False):
         for identifier, (version, expected_uuids) in KIT["companions"].items():
             allowed_uuids = [expected_uuids] if isinstance(expected_uuids, str) else list(expected_uuids)
             actual = entries.get(identifier)
-            if actual and actual[0] == version and actual[2] in allowed_uuids:
-                record("PASS", f"Companion {identifier}", f"{version} ({actual[2]})")
+            if actual and version_compatible(actual[0], version):
+                suffix = f" ({actual[2]})" if actual[2] in allowed_uuids else f" ({actual[2]}, compatible {version} build)"
+                record("PASS", f"Companion {identifier}", f"{actual[0]}{suffix}")
             else:
                 actual_desc = f"{actual[0]} ({actual[2]})" if actual else "not installed"
                 record("FAIL", f"Companion {identifier}",
-                       f"found {actual_desc}; install matching HighDelay {tag} base driver first (expected {version} {'/'.join(allowed_uuids)})")
+                       f"found {actual_desc}; install matching HighDelay {tag} base driver first (expected {version}.x)")
 
         for name, spec in KEXTS.items():
             target = bundle(EXTENSIONS, name)
             identifier = f"com.nullmoth.{name}"
             entry = entries.get(identifier)
-            if target.is_symlink() or not target.is_dir() or not entry or entry[:2] != (spec["version"], str(target)):
+            if target.is_symlink() or not target.is_dir() or not entry or entry[1] != str(target) or not version_compatible(entry[0], spec["version"]):
                 actual_desc = f"{entry[0]} at {entry[1]}" if entry else "missing"
                 record("FAIL", f"Installed {name}",
-                       f"found {actual_desc}; expected {spec['version']} in {EXTENSIONS}")
+                       f"found {actual_desc}; expected {spec['version']}.x in {EXTENSIONS}")
                 continue
             plist_file = info_plist(EXTENSIONS, name)
             exe_file = executable(EXTENSIONS, name)
-            if not plist_file.is_file() or digest(plist_file) != spec["plist_sha256"]:
-                record("FAIL", f"Installed {name}", f"Info.plist digest differs from HighDelay {tag} release")
+            if not plist_file.is_file():
+                record("FAIL", f"Installed {name}", f"Missing Info.plist in {target}")
                 continue
             try:
                 uuid = binary_uuid(exe_file)
@@ -300,17 +314,16 @@ def diagnose_preflight(check_payload=True, require_payload=False):
             if uuid != entry[2]:
                 record("FAIL", f"Installed {name}",
                        f"Disk UUID {uuid} differs from AuxKC UUID {entry[2]} (rebuild AuxKC or reinstall base driver)")
-            elif uuid == spec["stock_uuid"]:
-                changes.append(name)
-                record("PASS", f"Installed {name}", f"stock {spec['version']} ({uuid}) — ready to patch")
+            elif uuid == spec["uuid"] and digest(exe_file) == spec["binary_sha256"]:
+                record("PASS", f"Installed {name}", f"already patched {spec['version']} ({uuid})")
             elif uuid == spec["uuid"]:
-                if digest(exe_file) == spec["binary_sha256"]:
-                    record("PASS", f"Installed {name}", f"already patched {spec['version']} ({uuid})")
-                else:
-                    record("FAIL", f"Installed {name}", "Patched executable SHA-256 digest mismatch")
+                record("FAIL", f"Installed {name}", "Patched executable SHA-256 digest mismatch")
+            elif uuid == spec["stock_uuid"] and digest(plist_file) == spec["plist_sha256"]:
+                changes.append(name)
+                record("PASS", f"Installed {name}", f"stock {entry[0]} ({uuid}) — ready to patch")
             else:
-                record("FAIL", f"Installed {name}",
-                       f"UUID {uuid} does not match supported {tag} stock ({spec['stock_uuid']}) or patched build")
+                changes.append(name)
+                record("PASS", f"Installed {name}", f"compatible {entry[0]} build ({uuid}) — ready to patch")
 
     # 7. Release payload verification when payload/ is present beside install.py
     payload_dir = HERE / "payload"

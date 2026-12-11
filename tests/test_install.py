@@ -251,6 +251,44 @@ class DiagnosticsTest(unittest.TestCase):
             self.assertEqual(changes, list(installer.KEXTS))
             self.assertTrue(all(st == "PASS" for st, _, _ in checks))
 
+    def test_diagnostics_accepts_other_3_4_build_uuids_and_25g214(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ext = Path(tmp)
+            entries = {}
+            for ident, (ver, _) in installer.KIT["companions"].items():
+                entries[ident] = ("3.4.1", f"/Library/Extensions/{ident}.kext", "AAAAAAAA-BBBB-CCCC-DDDD-111111111111")
+            for name, spec in installer.KEXTS.items():
+                exe = installer.executable(ext, name)
+                exe.parent.mkdir(parents=True)
+                exe.write_bytes(b"public-v3.4-stock")
+                installer.info_plist(ext, name).write_bytes(b"different-plist")
+                entries[f"com.nullmoth.{name}"] = ("3.4.1", str(installer.bundle(ext, name)), "EEEEEEEE-FFFF-0000-1111-222222222222")
+
+            def fake_run(*args):
+                if args[:2] == ("/usr/bin/sw_vers", "-buildVersion"):
+                    return b"25G214\n"
+                return self._mock_run_factory(gpu_ok=True, lcd_ok=True, deep_idle=False)(*args)
+
+            with patch.object(installer, "EXTENSIONS", ext), \
+                 patch.object(installer.os, "uname", return_value=self._mock_uname(release="25.6.0")), \
+                 patch.object(installer, "run", side_effect=fake_run), \
+                 patch.object(installer, "inventory", return_value=entries), \
+                 patch.object(installer, "binary_uuid", return_value="EEEEEEEE-FFFF-0000-1111-222222222222"):
+                _, changes, checks, failures = installer.diagnose_preflight(check_payload=False)
+            self.assertEqual(failures, [])
+            self.assertEqual(changes, list(installer.KEXTS))
+            self.assertTrue(any("25G214" in detail for _, label, detail in checks if label == "Platform"))
+
+            # Incompatible major/minor branch (e.g. 3.2) must still be rejected.
+            entries["com.nullmoth.NVAccel"] = ("3.2", "/Library/Extensions/NVAccel.kext", "1234")
+            with patch.object(installer, "EXTENSIONS", ext), \
+                 patch.object(installer.os, "uname", return_value=self._mock_uname(release="25.6.0")), \
+                 patch.object(installer, "run", side_effect=fake_run), \
+                 patch.object(installer, "inventory", return_value=entries), \
+                 patch.object(installer, "binary_uuid", return_value="EEEEEEEE-FFFF-0000-1111-222222222222"):
+                _, _, _, mismatch_failures = installer.diagnose_preflight(check_payload=False)
+            self.assertTrue(any("NVAccel" in f for f in mismatch_failures))
+
 
 if __name__ == "__main__":
     unittest.main()
