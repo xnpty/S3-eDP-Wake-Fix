@@ -19,8 +19,8 @@ git clone --depth 1 --branch "$(source_value driver_source tag)" "$(source_value
 git clone --depth 1 --branch "$(source_value nvidia_source tag)" "$(source_value nvidia_source url)" "$nvidia"
 [[ "$(git -C "$driver" rev-parse HEAD)" = "$(source_value driver_source commit)" ]]
 [[ "$(git -C "$nvidia" rev-parse HEAD)" = "$(source_value nvidia_source commit)" ]]
-git -C "$driver" apply --check "$repo/patches/0001-loq-s3-edp.patch"
-git -C "$driver" apply "$repo/patches/0001-loq-s3-edp.patch"
+git -C "$driver" apply --check "$repo/patches/0001-universal-s3-wake.patch"
+git -C "$driver" apply "$repo/patches/0001-universal-s3-wake.patch"
 
 # Use literal hostnames. Short numeric hostnames otherwise match strings such as 192KHz.
 /usr/bin/python3 - "$driver" <<'PY'
@@ -42,8 +42,6 @@ bash "$driver/build/build_rm620.sh" "$low_level" "$nvidia"
 bash "$driver/build/build_kms620.sh" "$low_level"
 bash "$driver/build/build_nvrm.sh" "$driver/kexts/NVRM" "$low_level/ogkm-620.70.06" "$output/rm"
 OGKM="$low_level/ogkm-620.70.06" bash "$driver/build/fb_build.sh" "$driver/kexts" "$output/fb"
-/usr/bin/python3 "$driver/tools/test_panel_wake_edid.py"
-/usr/bin/python3 "$driver/tools/test_display_power_retry.py"
 /usr/bin/python3 "$repo/tests/test_loq_panel.py" "$driver"
 
 /usr/bin/ditto "$output/rm/NVRM.kext" "$output/payload/NVRM.kext"

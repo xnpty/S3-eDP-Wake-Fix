@@ -37,6 +37,19 @@ class WakeDiagnosisTest(unittest.TestCase):
         self.assertEqual(report.wake_sources, ("RTC", "XDCI", "CNVW"))
         self.assertEqual(report.modesets, {0: (True, 0)})
 
+    def test_reports_universal_s3_edp_mux_logs(self):
+        report = analyze_wake(events(
+            "NVRM-xnu: S3 eDP before sleep: mode 2 route 2 reset 0",
+            "ACPI SLEEP", "ACPI S3 WAKE",
+            "NVRM-xnu: S3 eDP after wake: mode 2 route 1 reset 0",
+            "NVRM-xnu: S3 eDP discrete route restore: 0x0, route 2",
+            GOOD_RM, MODESET_OK,
+        ))
+        self.assertEqual(report.state, "S3")
+        self.assertEqual(report.mux_before, (2, 2, 0))
+        self.assertEqual(report.mux_after, (2, 1, 0))
+        self.assertEqual(report.route_restore, (0, 2))
+
     def test_routes_a_desktop_failure_to_gpu_or_display(self):
         report = analyze_wake(events("ACPI S3 WAKE", BAD_RM))
         self.assertIn("PCIe and GSP", report.finding("dp", "dark"))

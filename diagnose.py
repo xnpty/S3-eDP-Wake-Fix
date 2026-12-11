@@ -17,8 +17,8 @@ RESUME = re.compile(
     r"user channels restarted -> (0x[\da-fA-F]+)"
 )
 MODESET = re.compile(r"display wake: head (\d+) mode and surface committed again -> (ok|FAILED) \(rc (-?\d+)\)")
-MUX = re.compile(r"LOQ S3 eDP (before sleep|after wake): mode (\d+) route (\d+) reset (\d+)")
-RESTORED = re.compile(r"LOQ S3 eDP discrete route restore: (0x[\da-fA-F]+), route (\d+)")
+MUX = re.compile(r"(?:LOQ )?S3 eDP (before sleep|after wake): mode (\d+) route (\d+) reset (\d+)")
+RESTORED = re.compile(r"(?:LOQ )?S3 eDP discrete route restore: (0x[\da-fA-F]+), route (\d+)")
 LOADED = re.compile(
     r"\bcom\.nullmoth\.(NVRM|NVAccel|NVRMFB|NVRMAGDC) \(([\d.]+)\) "
     r"([A-Fa-f0-9-]{36})\b"
@@ -28,7 +28,8 @@ PREDICATE = (
     '(eventMessage BEGINSWITH "ACPI S" AND eventMessage ENDSWITH " WAKE") OR '
     'eventMessage CONTAINS "rm_power_management(RESUME)" OR '
     'eventMessage CONTAINS "display wake: head" OR '
-    'eventMessage CONTAINS "LOQ S3 eDP" OR '
+    'eventMessage CONTAINS "S3 eDP" OR '
+    'eventMessage CONTAINS "S3 wake:" OR '
     'eventMessage CONTAINS "AppleACPIPlatformPower Wake reason:")'
 )
 
@@ -167,6 +168,62 @@ def display_adapters(nodes):
     return adapters
 
 
+def detect_gpu_acpi_topology(nodes):
+    """Inspect PCI display nodes to find NVIDIA GPU ACPI path and active iGPU presence."""
+    nvidia = []
+    has_igpu = False
+    for node in nodes:
+        keys = ("class-code", "vendor-id", "device-id", "subsystem-vendor-id", "subsystem-id")
+        values = [node.get(key, b"") for key in keys]
+        if not all(isinstance(value, bytes) and len(value) <= 4 for value in values):
+            continue
+        pci_class, vendor, device, subvendor, subsystem = [int.from_bytes(value, "little") for value in values]
+        if pci_class >> 16 != 3 or not vendor or not device:
+            continue
+        if vendor == 0x10de:
+            ident = f"{vendor:04x}:{device:04x}"
+            if subvendor and subsystem:
+                ident += f" [{subvendor:04x}:{subsystem:04x}]"
+            nvidia.append((ident, node.get("acpi-path")))
+        elif vendor == 0x8086:
+            has_igpu = True
+
+    has_mux = False
+    acpi_path = nvidia[0][1] if nvidia else None
+    if isinstance(acpi_path, str) and acpi_path:
+        try:
+            acpi_nodes = plistlib.loads(read_command("/usr/sbin/ioreg", "-p", "IOACPIPlane", "-n", acpi_path.split("/")[-1].split("@")[0], "-a", "-r", "-d", "2"))
+        except (OSError, subprocess.SubprocessError, plistlib.InvalidFileException):
+            acpi_nodes = []
+        for gpu_node in acpi_nodes:
+            for child in gpu_node.get("IORegistryEntryChildren", ()):
+                name = str(child.get("IORegistryEntryName", ""))
+                if name.startswith(("LCD", "EDP")) or "_ADR" in child:
+                    has_mux = True
+                    break
+
+    if has_mux:
+        profile = "laptop_mux"
+    elif connector_hint_laptop(nvidia):
+        profile = "laptop_dgpu_only"
+    else:
+        profile = "desktop_or_external"
+    return {
+        "nvidia": nvidia,
+        "has_igpu": has_igpu,
+        "has_acpi_mux": has_mux,
+        "acpi_path": acpi_path,
+        "profile": profile,
+    }
+
+
+def connector_hint_laptop(nvidia_list):
+    for ident, _ in nvidia_list:
+        if "28e" in ident or "28a" in ident or "25a" in ident or "25e" in ident or "24b" in ident or "1f9" in ident or "1f1" in ident:
+            return True
+    return False
+
+
 def print_report(report, connector, screen):
     print(f"Connector {connector}, physical screen {screen}")
     print(f"ACPI wake state {report.state or 'not recorded'}")
@@ -180,10 +237,10 @@ def print_report(report, connector, screen):
     for label, state in (("before sleep", report.mux_before), ("after wake", report.mux_after)):
         if state:
             mode, route, reset = state
-            print(f"LOQ eDP {label}, mode {mode}, route {route}, reset {reset}")
+            print(f"S3 eDP {label}, mode {mode}, route {route}, reset {reset}")
     if report.route_restore:
         status, route = report.route_restore
-        print(f"LOQ route restore status {status:#x}, route {route}")
+        print(f"S3 eDP route restore status {status:#x}, route {route}")
     print(report.finding(connector, screen))
 
 
@@ -203,7 +260,9 @@ def main():
     print(f"macOS {macos_version} ({macos_build}), {os.uname().machine}")
     nodes = plistlib.loads(read_command("/usr/sbin/ioreg", "-a", "-r", "-c", "IOPCIDevice", "-d", "1"))
     adapters = display_adapters(nodes)
+    topo = detect_gpu_acpi_topology(nodes)
     print(f"PCI display adapters {', '.join(adapters) or 'none reported'}")
+    print(f"Detected profile {topo['profile']} (acpi={topo['acpi_path'] or 'none'}, acpi_mux={topo['has_acpi_mux']}, active_igpu={topo['has_igpu']})")
     try:
         kexts = read_command("/usr/bin/kmutil", "showloaded", "--list-only").decode(errors="replace")
     except (OSError, subprocess.SubprocessError):

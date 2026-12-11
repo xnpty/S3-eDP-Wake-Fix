@@ -120,8 +120,7 @@ class DiagnosticsTest(unittest.TestCase):
     def _mock_uname(self, machine="x86_64", release="25.7.1"):
         return os.uname_result(("Darwin", "host", release, "ver", machine))
 
-    def _mock_run_factory(self, gpu_ok=True, lcd_ok=True, deep_idle=False, bootargs="nvrmloqs3=1", hybrid_igpu=False):
-        pegp = [{"acpi-path": installer.GPU_PATH, **{k: bytes.fromhex(v) for k, v in installer.GPU_PCI.items()}}] if gpu_ok else []
+    def _mock_run_factory(self, gpu_ok=True, nvidia_present=True, lcd_ok=True, deep_idle=False, bootargs="nvrms3fix=1", hybrid_igpu=False):
         peg1 = [{
             "IORegistryEntryName": "PEG1",
             "IORegistryEntryLocation": "10000",
@@ -136,10 +135,11 @@ class DiagnosticsTest(unittest.TestCase):
         }] if lcd_ok else []
         pci = [{
             "class-code": bytes.fromhex("00000300"),
-            "vendor-id": bytes.fromhex("de100000"),
+            "vendor-id": bytes.fromhex("de100000" if nvidia_present else "02100000"),
             "device-id": bytes.fromhex("e1280000" if gpu_ok else "84280000"),
             "subsystem-vendor-id": bytes.fromhex("aa170000"),
             "subsystem-id": bytes.fromhex("063d0000" if gpu_ok else "99990000"),
+            "acpi-path": "IOACPIPlane:/_SB/PC00/PEG1@10000/PEGP@0",
         }]
         if hybrid_igpu:
             pci.append({
@@ -156,10 +156,10 @@ class DiagnosticsTest(unittest.TestCase):
                 return b"26.7.1\n"
             if args[:2] == ("/usr/bin/sw_vers", "-buildVersion"):
                 return b"25G241\n"
-            if args[:4] == ("/usr/sbin/ioreg", "-a", "-r", "-n") and args[4] == "PEGP":
-                return plistlib.dumps(pegp) if pegp else b""
             if args[:5] == ("/usr/sbin/ioreg", "-p", "IOACPIPlane", "-n", "PEG1"):
                 return plistlib.dumps(peg1) if peg1 else b""
+            if args[:4] == ("/usr/sbin/ioreg", "-p", "IOACPIPlane", "-n"):
+                return plistlib.dumps(peg1) if lcd_ok else b""
             if args[:4] == ("/usr/sbin/ioreg", "-a", "-r", "-c") and args[4] == "IOPCIDevice":
                 return plistlib.dumps(pci)
             if args[:4] == ("/usr/sbin/ioreg", "-a", "-r", "-c") and args[4] == "IOPMrootDomain":
@@ -172,23 +172,34 @@ class DiagnosticsTest(unittest.TestCase):
 
     def test_diagnostics_reports_all_failures_without_stopping_early(self):
         with patch.object(installer.os, "uname", return_value=self._mock_uname()), \
-             patch.object(installer, "run", side_effect=self._mock_run_factory(gpu_ok=False, lcd_ok=False, deep_idle=True, bootargs="")), \
+             patch.object(installer, "run", side_effect=self._mock_run_factory(gpu_ok=False, nvidia_present=False, lcd_ok=False, deep_idle=True, bootargs="")), \
              patch.object(installer, "inventory", return_value={}):
             _, changes, checks, failures = installer.diagnose_preflight(check_payload=False)
         self.assertEqual(changes, [])
         statuses = {label: status for status, label, _ in checks}
         self.assertEqual(statuses["Platform"], "PASS")
         self.assertEqual(statuses["GPU Profile"], "FAIL")
-        self.assertEqual(statuses["ACPI eDP MUX"], "FAIL")
+        self.assertEqual(statuses["ACPI eDP MUX"], "INFO")
         self.assertEqual(statuses["Sleep Mode"], "WARN")
         self.assertEqual(statuses["Boot-Arg"], "INFO")
-        self.assertGreaterEqual(len(failures), 4)
+        self.assertGreaterEqual(len(failures), 2)
         out = StringIO()
         with redirect_stdout(out):
             installer.print_diagnostics(checks, failures, changes)
         self.assertIn("NOT ELIGIBLE", out.getvalue())
-        self.assertIn("10de:2884 [17aa:9999]", out.getvalue())
+        self.assertIn("1002:2884 [17aa:9999]", out.getvalue())
         self.assertIn("IOPMDeepIdleSupported=True", out.getvalue())
+
+    def test_diagnostics_accepts_any_nvidia_gpu_even_without_igpu_or_acpi_mux(self):
+        with patch.object(installer.os, "uname", return_value=self._mock_uname()), \
+             patch.object(installer, "run", side_effect=self._mock_run_factory(gpu_ok=False, nvidia_present=True, lcd_ok=False, deep_idle=False, bootargs="nvrms3fix=1")), \
+             patch.object(installer, "inventory", return_value={}):
+            _, _, checks, _ = installer.diagnose_preflight(check_payload=False)
+        statuses = {label: status for status, label, _ in checks}
+        self.assertEqual(statuses["GPU Profile"], "PASS")
+        self.assertEqual(statuses["Graphics Mode"], "PASS")
+        self.assertEqual(statuses["ACPI eDP MUX"], "INFO")
+        self.assertEqual(statuses["Boot-Arg"], "PASS")
 
     def test_diagnostics_warns_on_hybrid_igpu_and_blocks_missing_payload_for_install(self):
         with tempfile.TemporaryDirectory() as tmp:

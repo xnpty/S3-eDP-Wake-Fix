@@ -186,43 +186,59 @@ def diagnose_preflight(check_payload=True, require_payload=False):
     else:
         record("FAIL", "Platform", f"{os_desc} — this kit requires Intel (x86_64) macOS Tahoe (Darwin 25.x)")
 
-    # 2. GPU PCI profile & discrete-only graphics mode check
-    gpu_matched = False
+    # 2. Universal NVIDIA PCI GPU & ACPI display MUX discovery
     adapters = detected_display_adapters()
+    nvidia_nodes = []
     try:
-        nodes = ioreg_nodes("-a", "-r", "-n", "PEGP", "-d", "1")
-        gpu_matched = any(
-            node.get("acpi-path") == GPU_PATH and
-            all(node.get(key) == bytes.fromhex(value) for key, value in GPU_PCI.items())
-            for node in nodes
-        )
+        pci_nodes = ioreg_nodes("-a", "-r", "-c", "IOPCIDevice", "-d", "1")
+        for node in pci_nodes:
+            cls = node.get("class-code", b"")
+            vid = node.get("vendor-id", b"")
+            did = node.get("device-id", b"")
+            svid = node.get("subsystem-vendor-id", b"")
+            sid = node.get("subsystem-id", b"")
+            if not all(isinstance(v, bytes) and len(v) <= 4 for v in (cls, vid, did)):
+                continue
+            if int.from_bytes(cls, "little") >> 16 == 3 and int.from_bytes(vid, "little") == 0x10de:
+                nvidia_nodes.append((
+                    int.from_bytes(did, "little"),
+                    int.from_bytes(svid, "little") if isinstance(svid, bytes) and svid else 0,
+                    int.from_bytes(sid, "little") if isinstance(sid, bytes) and sid else 0,
+                    node.get("acpi-path"),
+                ))
     except (OSError, RuntimeError, plistlib.InvalidFileException) as error:
-        record("FAIL", "GPU Profile", f"Could not query PEGP in IORegistry ({error})")
+        record("FAIL", "GPU Profile", f"Could not query IOPCIDevice in IORegistry ({error})")
     else:
-        if gpu_matched:
-            record("PASS", "GPU Profile", "Lenovo LOQ PEG1 RTX 4050 (10de:28e1, subsystem 17aa:3d06)")
+        if nvidia_nodes:
+            did, svid, sid, acpi_path = nvidia_nodes[0]
+            sub = f" [{svid:04x}:{sid:04x}]" if svid and sid else ""
+            record("PASS", "GPU Profile", f"NVIDIA GPU 10de:{did:04x}{sub} at {acpi_path or 'ACPI unavailable'}")
             igpus = [adapter for adapter in adapters if adapter.startswith("8086:")]
             if igpus:
                 record("WARN", "Graphics Mode",
-                       f"Intel iGPU detected alongside RTX ({', '.join(adapters)}) — verify BIOS is set to Discrete Graphics (dGPU-only)")
+                       f"Intel iGPU detected alongside NVIDIA ({', '.join(adapters)}) — verify BIOS is set to Discrete Graphics (dGPU-only)")
             elif adapters:
                 record("PASS", "Graphics Mode", "Discrete-only PCI display configuration (no active iGPU detected)")
         else:
             found_text = ", ".join(adapters) if adapters else "none reported"
-            record("FAIL", "GPU Profile",
-                   f"Unsupported GPU ({found_text}); requires Lenovo LOQ RTX 4050 10de:28e1 [17aa:3d06] at {GPU_PATH}")
+            record("FAIL", "GPU Profile", f"No NVIDIA PCI GPU detected ({found_text})")
 
-    # 3. ACPI eDP MUX device check (PEG1@10000/PEGP@0/LCD0@8000a450 in IOACPIPlane)
+    # 3. Optional ACPI eDP MUX check (present on Optimus/MUX laptops, absent on dGPU-only/desktop rigs)
     try:
         lcd_matched = has_loq_edp_mux()
+        if not lcd_matched and nvidia_nodes and isinstance(nvidia_nodes[0][3], str):
+            acpi_leaf = nvidia_nodes[0][3].split("/")[-1].split("@")[0]
+            for gpu_node in ioreg_nodes("-p", "IOACPIPlane", "-n", acpi_leaf, "-a", "-r", "-d", "2"):
+                if any(str(ch.get("IORegistryEntryName", "")).startswith(("LCD", "EDP")) for ch in gpu_node.get("IORegistryEntryChildren", ())):
+                    lcd_matched = True
+                    break
     except (OSError, RuntimeError, plistlib.InvalidFileException) as error:
-        record("WARN", "ACPI eDP MUX", f"Could not query PEG1/PEGP/LCD0 in IOACPIPlane ({error})")
+        record("INFO", "ACPI eDP MUX", f"Skipped ACPI MUX scan ({error}) — PCIe & EDID S3 recovery remain active")
     else:
         if lcd_matched:
-            record("PASS", "ACPI eDP MUX", f"{LCD_PATH} present (discrete eDP MUX path available)")
+            record("PASS", "ACPI eDP MUX", "ACPI panel MUX child detected (MXDM/MXDS save+restore active across S3)")
         else:
-            record("FAIL", "ACPI eDP MUX",
-                   f"{LCD_PATH} not found — verify BIOS is in discrete-only graphics mode on a supported LOQ board")
+            record("INFO", "ACPI eDP MUX", "No ACPI eDP MUX child found (dGPU-only laptop or desktop mode; PCIe + EDID recovery active)")
 
     # 4. ACPI S3 vs Deep Idle check
     deep_idle = deep_idle_supported()
@@ -236,10 +252,12 @@ def diagnose_preflight(check_payload=True, require_payload=False):
 
     # 5. Boot-arg check
     args_tokens = boot_args_text().split()
-    if "nvrmloqs3=1" in args_tokens:
-        record("PASS", "Boot-Arg", "nvrmloqs3=1 is active in kern.bootargs")
+    if "nvrms3fix=1" in args_tokens:
+        record("PASS", "Boot-Arg", "nvrms3fix=1 is active in kern.bootargs")
+    elif "nvrmloqs3=1" in args_tokens:
+        record("PASS", "Boot-Arg", "nvrmloqs3=1 (legacy alias) is active in kern.bootargs")
     else:
-        record("INFO", "Boot-Arg", "nvrmloqs3=1 not yet active (add nvrmloqs3=1 to OpenCore boot-args before rebooting)")
+        record("INFO", "Boot-Arg", "nvrms3fix=1 not yet active (add nvrms3fix=1 to OpenCore boot-args before rebooting)")
 
     # 6. AuxKC, HighDelay companions, and installed NVRM / NVRMFB
     entries = {}
@@ -471,7 +489,7 @@ def rollback(backup):
         if digest(AUXKC) != receipt["installed_aux"]:
             raise RuntimeError("The system AuxKC changed during rollback.")
         out.replace(AUXKC)
-    print("Restored the original kexts and AuxKC. Restore your EFI backup or remove nvrmloqs3=1, then restart.")
+    print("Restored the original kexts and AuxKC. Restore your EFI backup or remove nvrms3fix=1 / nvrmloqs3=1, then restart.")
 
 
 def main():
