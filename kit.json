@@ -1,6 +1,6 @@
 {
   "name": "S3-eDP-Wake-Fix",
-  "version": "0.4.1-v3.4",
+  "version": "0.4.2-v3.4",
   "driver_source": {
     "url": "https://github.com/HighDelay/nvidia-macos-driver-nvk",
     "tag": "v3.4-nvk",

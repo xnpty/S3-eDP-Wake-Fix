@@ -424,11 +424,17 @@ def replace_bundles(work, names):
 def build_auxkc(out, entries):
     args = [
         "/usr/bin/kmutil", "create", "-V", "release", "-a", "x86_64", "--new", "aux",
+        "--volume-root", "/", "--allow-missing-kdk",
+    ]
+    kernel = Path("/System/Library/Kernels/kernel")
+    if kernel.is_file():
+        args.extend(["--kernel", str(kernel)])
+    args.extend([
         "--explicit-only",
         "-B", str(BASE_KC / "BootKernelExtensions.kc"),
         "-S", str(BASE_KC / "SystemKernelExtensions.kc"), "-A", str(out),
         "--no-authorization",
-    ]
+    ])
     for _, installed, _ in sorted(entries.values()):
         if not Path(installed).is_dir():
             raise RuntimeError(f"Existing AuxKC bundle is missing at {installed}")

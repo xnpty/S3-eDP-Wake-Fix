@@ -289,6 +289,25 @@ class DiagnosticsTest(unittest.TestCase):
                 _, _, _, mismatch_failures = installer.diagnose_preflight(check_payload=False)
             self.assertTrue(any("NVAccel" in f for f in mismatch_failures))
 
+    def test_build_auxkc_passes_allow_missing_kdk_and_volume_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kext_dir = Path(tmp) / "Dummy.kext"
+            kext_dir.mkdir()
+            recorded = []
+
+            def fake_run(*args):
+                recorded.append(list(args))
+                return b""
+
+            with patch.object(installer, "run", side_effect=fake_run):
+                installer.build_auxkc(Path(tmp) / "out.kc", {"com.example.Dummy": ("1.0", str(kext_dir), "UUID")})
+            self.assertEqual(len(recorded), 1)
+            cmd = recorded[0]
+            self.assertIn("--allow-missing-kdk", cmd)
+            idx = cmd.index("--volume-root")
+            self.assertEqual(cmd[idx + 1], "/")
+            self.assertIn(str(kext_dir), cmd)
+
 
 if __name__ == "__main__":
     unittest.main()
